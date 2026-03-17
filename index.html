@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Pixel Trail - Free HTML5 Game</title>
+  <meta name="description" content="Play Pixel Trail - Draw a pixel path to guide a retro sprite through obstacles as the screen zooms into tight corridors.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta property="og:title" content="Pixel Trail - Free HTML5 Game">
+  <meta property="og:description" content="Tap to phase-swap your Game Boy sprite and ghost through matching obstacles. A hyper-casual pixel runner.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/pixel-trail/">
+  <meta name="theme-color" content="#0f380f">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a1a0a;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: monospace;
+    }
+    #wrap {
+      position: relative;
+      width: 420px; height: 750px;
+      max-width: 100vw; max-height: 100vh;
+    }
+    canvas {
+      display: block;
+      width: 100%; height: 100%;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ─── CONSTANTS ─────────────────────────────────────────────────────────────
+const GB = {
+  bg:    '#0f380f',
+  dark:  '#306230',
+  light: '#8bac0f',
+  white: '#9bbc0f'
+};
+
+const W = 420, H = 750;
+const SPRITE_X = W / 4;
+const SPRITE_SIZE = 16;
+const OBS_W = 20, OBS_H_MIN = 30, OBS_H_MAX = 120;
+const TRAIL_LIFE = 500; // ms
+const TRAIL_INTERVAL = 60; // ms between trail dots
+
+// ─── CANVAS SETUP ──────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let DPR = Math.min(window.devicePixelRatio || 1, 3);
+
+function resize() {
+  const wrap = document.getElementById('wrap');
+  const rect = wrap.getBoundingClientRect();
+  DPR = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.width = rect.width * DPR;
+  canvas.height = rect.height * DPR;
+  ctx.setTransform(DPR * rect.width / W, 0, 0, DPR * rect.height / H, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── GAME STATE ────────────────────────────────────────────────────────────
+let state = 'start';
+let score = 0, best = +localStorage.getItem('ptBest') || 0;
+let phase = 'light'; // 'dark' | 'light'
+let speed = 220; // px/s world scroll speed
+let dist = 0;
+let lastTime = 0;
+let shakeTimer = 0, shakeMag = 0;
+let lastTrail = 0;
+let phaseFlash = 0; // flash timer for phase swap
+let ghostTimer = 0; // time remaining for ghost-through visual
+let obstacleTimer = 0;
+let obstacleInterval = 1.4; // seconds between obstacle spawns
+
+let obstacles = [];
+let trail = [];
+let particles = [];
+let bgPixels = [];
+
+// ─── INIT BG PIXELS ────────────────────────────────────────────────────────
+function initBgPixels() {
+  bgPixels = [];
+  for (let i = 0; i < 60; i++) {
+    bgPixels.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      size: Math.random() < 0.5 ? 2 : 4,
+      alpha: 0.08 + Math.random() * 0.1,
+      speed: 20 + Math.random() * 60
+    });
+  }
+}
+initBgPixels();
+
+// ─── SPRITE DEFINITION (pixel art 8x8 map scaled ×2) ───────────────────────
+const SPRITE_MAP = [
+  [0,0,1,1,1,1,0,0],
+  [0,1,1,1,1,1,1,0],
+  [0,1,0,1,1,0,1,0],
+  [0,1,1,1,1,1,1,0],
+  [0,0,1,0,0,1,0,0],
+  [0,1,1,0,0,1,1,0],
+  [1,1,0,0,0,0,1,1],
+  [1,0,0,0,0,0,0,1],
+];
+
+function drawSprite(x, y, p, alpha) {
+  const px = 2; // pixel size
+  const color = p === 'light' ? GB.light : GB.dark;
+  const outline = p === 'light' ? GB.white : GB.light;
+  ctx.globalAlpha = alpha || 1;
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      if (SPRITE_MAP[row][col]) {
+        ctx.fillStyle = color;
+        ctx.fillRect(x - 8 + col * px, y - 8 + row * px, px, px);
+      }
+    }
+  }
+  // outline glow
+  ctx.globalAlpha = (alpha || 1) * 0.5;
+  ctx.fillStyle = outline;
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      if (SPRITE_MAP[row][col]) {
+        const neighbors = [[-1,0],[1,0],[0,-1],[0,1]];
+        for (const [dr,dc] of neighbors) {
+          const nr = row + dr, nc = col + dc;
+          if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && !SPRITE_MAP[nr][nc]) {
+            ctx.fillRect(x - 8 + nc * px, y - 8 + nr * px, px, px);
+          }
+        }
+      }
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─── OBSTACLES ─────────────────────────────────────────────────────────────
+function spawnObstacle() {
+  const obsPhase = Math.random() < 0.5 ? 'dark' : 'light';
+  const h = OBS_H_MIN + Math.floor(Math.random() * (OBS_H_MAX - OBS_H_MIN) / 8) * 8;
+  // place on top or bottom half, or as a pillar pair
+  const type = Math.random();
+  if (type < 0.4) {
+    // top pillar
+    obstacles.push({ x: W + OBS_W, y: 0, w: OBS_W, h, phase: obsPhase, type: 'top' });
+  } else if (type < 0.8) {
+    // bottom pillar
+    obstacles.push({ x: W + OBS_W, y: H - h, w: OBS_W, h, phase: obsPhase, type: 'bot' });
+  } else {
+    // floating block in middle
+    const midH = 24 + Math.floor(Math.random() * 5) * 8;
+    const midY = H * 0.2 + Math.random() * H * 0.5;
+    obstacles.push({ x: W + OBS_W, y: midY, w: OBS_W, h: midH, phase: obsPhase, type: 'mid' });
+  }
+}
+
+// ─── PARTICLES ─────────────────────────────────────────────────────────────
+function spawnParticles(x, y, color, count, explosive) {
+  for (let i = 0; i < count; i++) {
+    const angle = (Math.PI * 2 * i) / count + Math.random() * 0.5;
+    const spd = explosive ? (60 + Math.random() * 140) : (20 + Math.random() * 80);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: 1,
+      decay: 0.8 + Math.random() * 1.2,
+      size: explosive ? (4 + Math.floor(Math.random() * 3) * 2) : 4,
+      color
+    });
+  }
+}
+
+function spawnGhostScatter(x, y, color) {
+  for (let i = 0; i < 12; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = 30 + Math.random() * 100;
+    particles.push({
+      x: x + (Math.random() - 0.5) * 20,
+      y: y + (Math.random() - 0.5) * 20,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd * 0.5,
+      life: 0.7 + Math.random() * 0.3,
+      decay: 1.5 + Math.random(),
+      size: 4,
+      color,
+      square: true
+    });
+  }
+}
+
+// ─── GAME LOGIC ────────────────────────────────────────────────────────────
+function startGame() {
+  state = 'playing';
+  score = 0;
+  dist = 0;
+  speed = 220;
+  phase = Math.random() < 0.5 ? 'light' : 'dark';
+  obstacles = [];
+  trail = [];
+  particles = [];
+  obstacleTimer = 1.0;
+  obstacleInterval = 1.4;
+  shakeTimer = 0;
+  ghostTimer = 0;
+  phaseFlash = 0;
+  lastTime = performance.now();
+  lastTrail = lastTime;
+  requestAnimationFrame(loop);
+}
+
+function swapPhase() {
+  phase = phase === 'light' ? 'dark' : 'light';
+  phaseFlash = 0.15;
+  spawnParticles(SPRITE_X, H / 2, phase === 'light' ? GB.light : GB.dark, 8, false);
+}
+
+function triggerGameOver() {
+  state = 'gameover';
+  if (score > best) { best = score; localStorage.setItem('ptBest', best); }
+  shakeTimer = 0.6;
+  shakeMag = 14;
+  spawnParticles(SPRITE_X, H / 2, GB.light, 20, true);
+  spawnParticles(SPRITE_X, H / 2, GB.dark, 20, true);
+}
+
+// ─── COLLISION ─────────────────────────────────────────────────────────────
+function checkCollisions() {
+  const sx = SPRITE_X, sy = H / 2;
+  const sr = SPRITE_SIZE / 2 - 2;
+  for (const obs of obstacles) {
+    if (obs.x - obs.w / 2 < sx + sr && obs.x + obs.w / 2 > sx - sr &&
+        obs.y < sy + sr && obs.y + obs.h > sy - sr) {
+      if (obs.phase === phase) {
+        // ghost through!
+        if (!obs.ghosted) {
+          obs.ghosted = true;
+          ghostTimer = 0.3;
+          spawnGhostScatter(sx, sy, obs.phase === 'light' ? GB.light : GB.dark);
+          score += 5;
+        }
+      } else {
+        // crash
+        triggerGameOver();
+        return;
+      }
+    }
+  }
+}
+
+// ─── UPDATE ────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (state !== 'playing') return;
+
+  dist += speed * dt;
+  score = Math.floor(dist / 50);
+  speed = 220 + dist * 0.04;
+  obstacleInterval = Math.max(0.7, 1.4 - dist * 0.0003);
+
+  // scroll obstacles
+  for (const obs of obstacles) obs.x -= speed * dt;
+  obstacles = obstacles.filter(o => o.x + o.w > -20);
+
+  // spawn obstacles
+  obstacleTimer -= dt;
+  if (obstacleTimer <= 0) {
+    spawnObstacle();
+    obstacleTimer = obstacleInterval;
+  }
+
+  // trail dots
+  const now = performance.now();
+  if (now - lastTrail > TRAIL_INTERVAL) {
+    trail.push({ x: SPRITE_X, y: H / 2, phase, born: now });
+    lastTrail = now;
+  }
+  trail = trail.filter(t => now - t.born < TRAIL_LIFE);
+
+  // particles
+  for (const p of particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 60 * dt;
+    p.life -= p.decay * dt;
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  // bg pixels
+  for (const b of bgPixels) {
+    b.x -= b.speed * dt;
+    if (b.x < -8) b.x = W + 8;
+  }
+
+  // timers
+  if (shakeTimer > 0) shakeTimer -= dt;
+  if (phaseFlash > 0) phaseFlash -= dt;
+  if (ghostTimer > 0) ghostTimer -= dt;
+
+  checkCollisions();
+}
+
+// ─── DRAW ──────────────────────────────────────────────────────────────────
+function drawBg() {
+  ctx.fillStyle = GB.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // scanlines
+  ctx.fillStyle = '#000000';
+  ctx.globalAlpha = 0.06;
+  for (let y = 0; y < H; y += 4) {
+    ctx.fillRect(0, y, W, 1);
+  }
+  ctx.globalAlpha = 1;
+
+  // bg pixel dots
+  for (const b of bgPixels) {
+    ctx.globalAlpha = b.alpha;
+    ctx.fillStyle = GB.dark;
+    ctx.fillRect(b.x, b.y, b.size, b.size);
+  }
+  ctx.globalAlpha = 1;
+
+  // ground line
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(0, H - 4, W, 2);
+  ctx.fillRect(0, 2, W, 2);
+}
+
+function drawObstacles() {
+  const now = performance.now();
+  for (const obs of obstacles) {
+    const color = obs.phase === 'light' ? GB.light : GB.dark;
+    const outlineColor = obs.phase === 'light' ? GB.white : GB.light;
+
+    if (obs.ghosted) {
+      ctx.globalAlpha = 0.25 + 0.15 * Math.sin(now * 0.02);
+    }
+
+    // pixelated fill — draw in 4px blocks
+    const px = 4;
+    ctx.fillStyle = color;
+    for (let py = 0; py < obs.h; py += px) {
+      for (let bx = 0; bx < obs.w; bx += px) {
+        ctx.fillRect(obs.x - obs.w / 2 + bx, obs.y + py, px - 1, px - 1);
+      }
+    }
+
+    // outline
+    ctx.globalAlpha = obs.ghosted ? 0.3 : 1;
+    ctx.fillStyle = outlineColor;
+    ctx.fillRect(obs.x - obs.w / 2 - 1, obs.y - 1, obs.w + 2, 2);
+    ctx.fillRect(obs.x - obs.w / 2 - 1, obs.y + obs.h - 1, obs.w + 2, 2);
+    ctx.fillRect(obs.x - obs.w / 2 - 1, obs.y, 2, obs.h);
+    ctx.fillRect(obs.x + obs.w / 2 - 1, obs.y, 2, obs.h);
+
+    // phase indicator pip (top center)
+    ctx.fillStyle = obs.phase === 'light' ? GB.white : GB.bg;
+    ctx.fillRect(obs.x - 4, obs.y + 4, 8, 8);
+
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawTrail() {
+  const now = performance.now();
+  for (const t of trail) {
+    const age = (now - t.born) / TRAIL_LIFE;
+    const alpha = (1 - age) * 0.7;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = t.phase === 'light' ? GB.light : GB.dark;
+    ctx.fillRect(t.x - 2, t.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    if (p.square) {
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    } else {
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPhaseIndicator() {
+  // pill indicator top center
+  const cx = W / 2, cy = 28;
+  const isLight = phase === 'light';
+
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 50, cy - 12, 100, 24);
+
+  // active side
+  ctx.fillStyle = isLight ? GB.light : GB.dark;
+  if (isLight) {
+    ctx.fillStyle = GB.light;
+    ctx.fillRect(cx + 2, cy - 10, 46, 20);
+  } else {
+    ctx.fillStyle = GB.dark;
+    ctx.fillRect(cx - 48, cy - 10, 46, 20);
+  }
+
+  // labels
+  ctx.fillStyle = isLight ? GB.bg : GB.white;
+  ctx.font = 'bold 9px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('DARK', cx - 25, cy + 4);
+
+  ctx.fillStyle = isLight ? GB.bg : GB.dark;
+  ctx.fillText('LITE', cx + 25, cy + 4);
+
+  // border
+  ctx.fillStyle = GB.white;
+  ctx.fillRect(cx - 50, cy - 12, 100, 2);
+  ctx.fillRect(cx - 50, cy + 10, 100, 2);
+  ctx.fillRect(cx - 50, cy - 12, 2, 24);
+  ctx.fillRect(cx + 48, cy - 12, 2, 24);
+
+  // phase flash overlay
+  if (phaseFlash > 0) {
+    ctx.globalAlpha = phaseFlash * 5;
+    ctx.fillStyle = isLight ? GB.white : GB.dark;
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHUD() {
+  ctx.fillStyle = GB.white;
+  ctx.font = 'bold 18px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(String(score).padStart(5, '0'), 12, 60);
+
+  ctx.font = '10px monospace';
+  ctx.fillStyle = GB.light;
+  ctx.fillText('BEST ' + String(best).padStart(5, '0'), 12, 75);
+}
+
+function drawStartScreen() {
+  ctx.fillStyle = GB.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // bg scanlines
+  ctx.fillStyle = '#000';
+  ctx.globalAlpha = 0.06;
+  for (let y = 0; y < H; y += 4) ctx.fillRect(0, y, W, 1);
+  ctx.globalAlpha = 1;
+
+  // bg pixels
+  for (const b of bgPixels) {
+    ctx.globalAlpha = b.alpha;
+    ctx.fillStyle = GB.dark;
+    ctx.fillRect(b.x, b.y, b.size, b.size);
+  }
+  ctx.globalAlpha = 1;
+
+  const cx = W / 2, cy = H / 2;
+
+  // title box
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 130, cy - 190, 260, 80);
+  ctx.fillStyle = GB.white;
+  ctx.fillRect(cx - 128, cy - 188, 256, 76);
+  ctx.fillStyle = GB.bg;
+  ctx.font = 'bold 32px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('PIXEL', cx, cy - 145);
+  ctx.fillText('PHASE', cx, cy - 112);
+
+  // subtitle
+  ctx.fillStyle = GB.light;
+  ctx.font = '10px monospace';
+  ctx.fillText('a Game Boy runner', cx, cy - 95);
+
+  // sprite preview
+  drawSprite(cx, cy - 40, 'light', 1);
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 30, cy - 8, 60, 4);
+
+  // instructions box
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 130, cy + 10, 260, 130);
+  ctx.fillStyle = GB.light;
+  ctx.font = '11px monospace';
+  ctx.fillText('TAP TO PHASE-SWAP', cx, cy + 35);
+  ctx.fillStyle = GB.white;
+  ctx.font = '10px monospace';
+  ctx.fillText('Match your phase to', cx, cy + 55);
+  ctx.fillText('GHOST through obstacles', cx, cy + 70);
+  ctx.fillStyle = GB.light;
+  ctx.fillText('Wrong phase = CRASH', cx, cy + 90);
+
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 60, cy + 105, 120, 28);
+  ctx.fillStyle = GB.white;
+  ctx.font = 'bold 11px monospace';
+  ctx.fillText('[ TAP TO START ]', cx, cy + 123);
+
+  // best score
+  if (best > 0) {
+    ctx.fillStyle = GB.light;
+    ctx.font = '10px monospace';
+    ctx.fillText('BEST: ' + best, cx, cy + 165);
+  }
+
+  // border
+  ctx.strokeStyle = GB.dark;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(4, 4, W - 8, H - 8);
+}
+
+function drawGameOverScreen() {
+  ctx.fillStyle = GB.bg;
+  ctx.globalAlpha = 0.85;
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+
+  const cx = W / 2, cy = H / 2;
+
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 140, cy - 140, 280, 260);
+  ctx.fillStyle = GB.light;
+  ctx.fillRect(cx - 138, cy - 138, 276, 256);
+  ctx.fillStyle = GB.bg;
+  ctx.fillRect(cx - 136, cy - 136, 272, 252);
+
+  ctx.fillStyle = GB.white;
+  ctx.font = 'bold 24px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('GAME OVER', cx, cy - 90);
+
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 100, cy - 72, 200, 2);
+
+  ctx.fillStyle = GB.light;
+  ctx.font = '11px monospace';
+  ctx.fillText('SCORE', cx - 50, cy - 50);
+  ctx.fillText('BEST', cx + 50, cy - 50);
+
+  ctx.fillStyle = GB.white;
+  ctx.font = 'bold 22px monospace';
+  ctx.fillText(score, cx - 50, cy - 25);
+  ctx.fillText(best, cx + 50, cy - 25);
+
+  if (score >= best && score > 0) {
+    ctx.fillStyle = GB.light;
+    ctx.font = '10px monospace';
+    ctx.fillText('* NEW BEST *', cx, cy + 5);
+  }
+
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 100, cy + 20, 200, 2);
+
+  ctx.fillStyle = GB.dark;
+  ctx.fillRect(cx - 80, cy + 40, 160, 36);
+  ctx.fillStyle = GB.white;
+  ctx.font = 'bold 12px monospace';
+  ctx.fillText('[ TAP TO RETRY ]', cx, cy + 63);
+
+  ctx.fillStyle = GB.light;
+  ctx.font = '9px monospace';
+  ctx.fillText('dist: ' + Math.floor(dist) + 'px', cx, cy + 95);
+}
+
+// ─── MAIN LOOP ─────────────────────────────────────────────────────────────
+let running = false;
+
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  update(dt);
+
+  // screen shake
+  let sx = 0, sy = 0;
+  if (shakeTimer > 0) {
+    sx = (Math.random() - 0.5) * shakeMag;
+    sy = (Math.random() - 0.5) * shakeMag;
+    shakeMag *= 0.88;
+  }
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  drawBg();
+  drawTrail();
+  drawObstacles();
+
+  // ghost flash overlay
+  if (ghostTimer > 0) {
+    ctx.globalAlpha = ghostTimer * 1.5;
+    ctx.fillStyle = phase === 'light' ? GB.light : GB.dark;
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
+  }
+
+  drawSprite(SPRITE_X, H / 2, phase, 1);
+  drawParticles();
+
+  if (state === 'playing') {
+    drawPhaseIndicator();
+    drawHUD();
+  }
+
+  if (state === 'gameover') {
+    drawParticles();
+    drawGameOverScreen();
+  }
+
+  ctx.restore();
+
+  if (state === 'playing') requestAnimationFrame(loop);
+  else running = false;
+}
+
+function startLoop() {
+  if (!running) {
+    running = true;
+    lastTime = performance.now();
+    requestAnimationFrame(loop);
+  }
+}
+
+// start screen passive animation
+function startScreenLoop(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+  for (const b of bgPixels) {
+    b.x -= b.speed * dt;
+    if (b.x < -8) b.x = W + 8;
+  }
+  drawStartScreen();
+  if (state === 'start') requestAnimationFrame(startScreenLoop);
+}
+
+// ─── INPUT ─────────────────────────────────────────────────────────────────
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (state === 'start') {
+    state = 'playing';
+    startGame();
+  } else if (state === 'playing') {
+    swapPhase();
+  } else if (state === 'gameover') {
+    startGame();
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    if (state === 'start') {
+      state = 'playing';
+      startGame();
+    } else if (state === 'playing') {
+      swapPhase();
+    } else if (state === 'gameover') {
+      startGame();
+    }
+  }
+});
+
+// ─── BOOT ──────────────────────────────────────────────────────────────────
+lastTime = performance.now();
+requestAnimationFrame(startScreenLoop);
+</script>
+</body>
+</html>
